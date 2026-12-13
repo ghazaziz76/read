@@ -5,9 +5,19 @@ article (so LinkedIn, Facebook and WhatsApp can build a preview) and sends human
 straight on to the real page on milleniumrx.biz.
 
 Run:  python build.py            (then publish.bat, or commit and push the docs/ folder)
+      python build.py --allow-missing    (only if an article was really removed from the site)
+      python build.py --refresh-images   (redraw every preview image instead of keeping the old ones)
 
-It only READS from the newsletter server (the article files, over FTP). Nothing on
-milleniumrx.biz is changed. Re-run it whenever a new article is published or scheduled.
+Where the articles come from (read-only, no password):
+  1. published articles: the public newsletter API on milleniumrx.biz (?action=list, ?action=get&id=)
+  2. issues not yet published: article files saved by hand in articles-local/ (config "articles_local";
+     git-ignored because those files hold full paid bodies). Empty the folder once they are published.
+Nothing on milleniumrx.biz is changed. Re-run it whenever a new article is published or scheduled.
+
+Safety: if the article list cannot be read, or any article that already has a bridge link
+(slugs.json) is missing, the build stops BEFORE docs/ is cleared, so a network fault never
+deletes pages that publish.bat would then push away. Existing preview images in docs/img are
+kept as they are (some were replaced by hand), unless --refresh-images is given.
 """
 import csv
 import html
@@ -16,10 +26,9 @@ import json
 import os
 import re
 import shutil
-import ssl
 import sys
-from ftplib import FTP_TLS
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -35,41 +44,75 @@ IMG_W, IMG_H = 1280, 720
 
 # ---------- data ----------
 
-def load_env():
-    """FTP login from the environment or from a local .env file (never committed)."""
-    env = dict(os.environ)
-    path = os.path.join(ROOT, '.env')
-    if os.path.isfile(path):
-        for line in open(path, encoding='utf-8'):
-            if '=' in line and not line.lstrip().startswith('#'):
-                k, v = line.strip().split('=', 1)
-                env.setdefault(k, v)
-    return env
+API = SITE + '/api/newsletter.php'
+LOCAL_DIR = os.path.join(ROOT, CONFIG.get('articles_local', 'articles-local'))
+
+
+class BuildStop(Exception):
+    """Raised before anything in docs/ is touched."""
+
+
+def api_get(params):
+    url = API + '?' + urlencode(params)
+    req = Request(url, headers={'User-Agent': 'MMR-bridge-build/1.0', 'Accept': 'application/json'})
+    with urlopen(req, timeout=30) as r:       # normal certificate checks
+        if r.status != 200:
+            raise BuildStop(f'{url} answered {r.status}')
+        return json.loads(r.read().decode('utf-8'))
+
+
+def usable(a):
+    return isinstance(a, dict) and a.get('status') in ('published', 'scheduled') and a.get('id') and a.get('title')
+
+
+def fetch_published():
+    """Published articles from the public newsletter API (read-only, no password)."""
+    try:
+        listing = api_get({'action': 'list'})
+    except (OSError, ValueError) as ex:      # URLError, HTTPError, timeouts, bad JSON
+        raise BuildStop(f'Could not read the article list over HTTPS: {ex}')
+    if not isinstance(listing, list) or not listing:
+        raise BuildStop('The article list over HTTPS came back empty or in an unexpected shape.')
+    articles = []
+    for item in listing:
+        aid = item.get('id') if isinstance(item, dict) else None
+        if not aid:
+            continue
+        try:
+            a = api_get({'action': 'get', 'id': aid})
+        except (OSError, ValueError) as ex:
+            raise BuildStop(f'Could not read article {aid} over HTTPS: {ex}')
+        if isinstance(a, dict) and isinstance(a.get('article'), dict):
+            a = a['article']
+        if usable(a):
+            articles.append(a)
+    return articles
+
+
+def read_local(skip_ids):
+    """Article files saved by hand in articles-local/ (issues not yet published), for ids the API did not give."""
+    articles = []
+    if not os.path.isdir(LOCAL_DIR):
+        return articles
+    for name in sorted(os.listdir(LOCAL_DIR)):
+        if not re.match(r'^\d{8}-.+\.json$', name):
+            continue                          # index.json, share_log.json, anything else
+        try:
+            a = json.load(open(os.path.join(LOCAL_DIR, name), encoding='utf-8-sig'))
+        except ValueError as ex:
+            raise BuildStop(f'{name} in {LOCAL_DIR} is not valid JSON: {ex}')
+        if usable(a) and a['id'] not in skip_ids:
+            articles.append(a)
+    return articles
 
 
 def fetch_articles():
-    """Read every article file from the newsletter server (read-only)."""
-    env = load_env()
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE          # the host's FTP certificate does not match its name
-    ftp = FTP_TLS(context=ctx, timeout=60)
-    ftp.connect(env['NEWSLETTER_FTP_HOST'])
-    ftp.login(env['NEWSLETTER_FTP_USER'], env['NEWSLETTER_FTP_PASS'])
-    ftp.prot_p()
-    ftp.cwd('articles')
-    articles = []
-    for name in sorted(ftp.nlst()):
-        if not re.match(r'^\d{8}-.+\.json$', name):
-            continue                          # index.json, share_log.json, config files...
-        buf = io.BytesIO()
-        ftp.retrbinary('RETR ' + name, buf.write)
-        a = json.loads(buf.getvalue().decode('utf-8'))
-        if isinstance(a, dict) and a.get('status') in ('published', 'scheduled') and a.get('title'):
-            articles.append(a)
-    ftp.quit()
+    published = fetch_published()
+    ids = {a['id'] for a in published}
+    local = read_local(ids)
+    articles = published + local
     articles.sort(key=lambda a: a.get('publish_date', ''))
-    return articles
+    return articles, len(published), len(local)
 
 
 # ---------- text helpers ----------
@@ -175,8 +218,38 @@ def load_frames():
     return frames
 
 
+KEPT_IMAGES = {}   # slug -> bytes of the image already published in docs/img (filled in main)
+
+
+def cover_image(a):
+    """The article's own cover picture from milleniumrx.biz, cropped to 16:9 (None if it cannot be read)."""
+    path = (a.get('cover_image') or '').lstrip('/')
+    if not re.match(r'^articles/images/[\w.-]+\.(png|jpe?g|webp)$', path, re.I):
+        return None
+    try:
+        req = Request(f'{SITE}/{path}', headers={'User-Agent': 'MMR-bridge-build/1.0'})
+        with urlopen(req, timeout=60) as r:
+            img = Image.open(io.BytesIO(r.read()))
+            img.load()
+    except (OSError, ValueError) as ex:
+        print(f'  (cover for {a["id"]} not read: {ex})')
+        return None
+    w, h = img.size
+    if w * IMG_H > h * IMG_W:                 # too wide: trim the sides
+        nw = h * IMG_W // IMG_H
+        img = img.crop(((w - nw) // 2, 0, (w - nw) // 2 + nw, h))
+    else:                                     # too tall: trim top and bottom
+        nh = w * IMG_H // IMG_W
+        img = img.crop((0, (h - nh) // 2, w, (h - nh) // 2 + nh))
+    return img
+
+
 def write_image(src_img, slug):
-    img = src_img.convert('RGB')
+    os.makedirs(os.path.join(OUT, 'img'), exist_ok=True)
+    if slug in KEPT_IMAGES:                   # keep the published image (may have been replaced by hand)
+        open(os.path.join(OUT, 'img', slug + '.jpg'), 'wb').write(KEPT_IMAGES[slug])
+        return f'{BASE}/img/{slug}.jpg'
+    img = src_img().convert('RGB') if callable(src_img) else src_img.convert('RGB')
     if img.size != (IMG_W, IMG_H):
         img = img.resize((IMG_W, IMG_H), Image.LANCZOS)
     os.makedirs(os.path.join(OUT, 'img'), exist_ok=True)
@@ -252,9 +325,26 @@ def write_page(slug, title, desc, image, dest, og_type, link_text):
 def main():
     if not BASE.startswith('https://'):
         sys.exit('Set "base_url" in config.json to the bridge site address first.')
-    articles = fetch_articles()
+    allow_missing = '--allow-missing' in sys.argv
+    refresh_images = '--refresh-images' in sys.argv
     slugs = json.load(open(SLUGS_FILE, encoding='utf-8')) if os.path.isfile(SLUGS_FILE) else {}
+    try:
+        articles, n_web, n_local = fetch_articles()
+        missing = sorted(set(slugs) - {a['id'] for a in articles})
+        if missing and not allow_missing:
+            raise BuildStop(f'{len(missing)} article(s) that already have a bridge link were not found '
+                            f'(first: {missing[0]}). Nothing was changed. If they were really removed '
+                            f'from the site, run: python build.py --allow-missing')
+    except BuildStop as ex:
+        sys.exit('STOPPED before touching docs/: ' + str(ex))
+    print(f'{n_web} published articles read over HTTPS, {n_local} from {LOCAL_DIR}')
     frames = load_frames()
+
+    img_dir = os.path.join(OUT, 'img')
+    if not refresh_images and os.path.isdir(img_dir):
+        for name in os.listdir(img_dir):
+            if name.endswith('.jpg'):
+                KEPT_IMAGES[name[:-4]] = open(os.path.join(img_dir, name), 'rb').read()
 
     if os.path.isdir(OUT):
         shutil.rmtree(OUT)
@@ -264,13 +354,13 @@ def main():
     # Newsletter sign-up page: at /newsletter/ and at the site root.
     n_title = SITE_NAME + ' — Millenium Malaysia Resources'
     n_desc = 'Practical insights on leadership, talent management and organizational growth. Subscribe free to get each new article.'
-    n_img = write_image(title_card('Business & Talent Management Newsletter',
-                                   'Practical insights on leadership, talent management and organizational growth'), 'newsletter')
+    n_img = write_image(lambda: title_card('Business & Talent Management Newsletter',
+                                           'Practical insights on leadership, talent management and organizational growth'), 'newsletter')
     for slug in ('newsletter', ''):
         write_page(slug, n_title, n_desc, n_img, SITE + '/newsletter.html', 'website', 'Continue to the newsletter')
 
     rows = [('Newsletter sign-up page', 'live', f'{BASE}/newsletter/', SITE + '/newsletter.html')]
-    made_cards = []
+    made_cards, used_covers = [], []
     taken = set(slugs.values()) | {'newsletter', 'img'}
     for a in articles:
         aid, title = a['id'], a['title'].strip()
@@ -280,11 +370,18 @@ def main():
         slug = slugs[aid]
         desc = shorten(a.get('teaser') or a.get('excerpt') or '')
         frame = frames.get(norm(title))
+        cover = None
+        if not frame and slug not in KEPT_IMAGES:
+            cover = cover_image(a)
         if frame:
-            image = write_image(Image.open(frame), slug)
+            image = write_image(lambda: Image.open(frame), slug)
+        elif cover is not None:
+            image = write_image(cover, slug)
+            used_covers.append(title)
         else:
-            image = write_image(title_card(title), slug)
-            made_cards.append(title)
+            if slug not in KEPT_IMAGES:
+                made_cards.append(title)
+            image = write_image(lambda: title_card(title), slug)
         dest = f'{SITE}/article.html?id={quote(aid)}'
         write_page(slug, title, desc, image, dest, 'article', 'Continue to the article')
         rows.append((title, a['status'], f'{BASE}/{slug}/', dest))
@@ -300,6 +397,10 @@ def main():
             w.writerows(rows)
 
     print(f'{len(articles)} article pages + newsletter page written to {OUT}')
+    if used_covers:
+        print("No ready-made frame, so the article's own cover picture was used for:")
+        for t in used_covers:
+            print('  -', t)
     if made_cards:
         print('No ready-made frame, so a title card was generated for:')
         for t in made_cards:
